@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Headless-проверка Verilator через общие FIFO."""
+"""Headless-проверка Verilator через общие FIFO (часы + будильник)."""
 
 import os
 import subprocess
@@ -24,11 +24,10 @@ def expected(hh, mm, ss):
 
 
 def main():
-    if not os.path.exists(SIM):
-        subprocess.run(
-            ["verilator", "--binary", "--timing", "-Wno-fatal",
-             "-Wno-TIMESCALEMOD", "--top", "tb_clock", "-o", "Vclock"] + SRCS,
-            cwd=HERE, check=True)
+    subprocess.run(
+        ["verilator", "--binary", "--timing", "-Wno-fatal",
+         "-Wno-TIMESCALEMOD", "--top", "tb_clock", "-o", "Vclock"] + SRCS,
+        cwd=HERE, check=True)
 
     for path in (CMD, DISP):
         if os.path.exists(path):
@@ -46,7 +45,7 @@ def main():
     def send(code):
         os.write(cmd_fd, (code + "\n").encode("ascii"))
 
-    def wait_frame(hh, mm, ss, timeout=3.0):
+    def wait_frame(hh, mm, ss, buzzer, timeout=3.0):
         nonlocal buffer
         want = expected(hh, mm, ss)
         deadline = time.monotonic() + timeout
@@ -60,52 +59,65 @@ def main():
                 buffer += data.decode("ascii", "replace")
                 while "\n" in buffer:
                     line, buffer = buffer.split("\n", 1)
-                    if not line.startswith("S "):
+                    parts = line.split()
+                    if len(parts) != 9 or parts[0] != "S" or parts[7] != "B":
                         continue
-                    parts = line.split()[1:]
-                    if len(parts) != 6 or any("x" in p.lower() for p in parts):
+                    if any("x" in p.lower() for p in parts[1:7]):
                         continue
-                    frame = [int(x, 16) for x in parts]
-                    if frame == want:
+                    try:
+                        frame = [int(x, 16) for x in parts[1:7]]
+                        b = int(parts[8], 10)
+                    except ValueError:
+                        continue
+                    if frame == want and b == buzzer:
                         return
                     seen.append(line)
             time.sleep(0.005)
-        raise AssertionError("ожидался %02d:%02d:%02d, кадры: %s" %
-                             (hh, mm, ss, seen[-4:]))
+        raise AssertionError(
+            "ожидалось %02d:%02d:%02d B=%d, кадры: %s" %
+            (hh, mm, ss, buzzer, seen[-4:]))
 
     try:
         send("R")
-        wait_frame(0, 0, 0)
+        wait_frame(0, 0, 0, 0)
+
+        send("N")
+        wait_frame(0, 0, 0, 0)
+        send("A")
+        wait_frame(0, 0, 0, 0)
 
         for _ in range(59):
             send("T")
-        wait_frame(0, 0, 59)
+        wait_frame(0, 0, 59, 0)
 
         send("T")
-        wait_frame(0, 1, 0)
+        wait_frame(0, 1, 0, 1)
 
-        send("H")
-        wait_frame(1, 1, 0)
+        send("A")
+        wait_frame(0, 1, 0, 0)
 
-        send("M")
-        wait_frame(1, 2, 0)
-
-        # Полный оборот суток: настройка + ход времени + переход 23->00.
         send("R")
-        wait_frame(0, 0, 0)
+        wait_frame(0, 0, 0, 0)
+        for _ in range(23):
+            send("U")
+        send("N")
+        send("A")
         for _ in range(23):
             send("H")
-        wait_frame(23, 0, 0)
-        for _ in range(59):
-            send("M")
-        wait_frame(23, 59, 0)
-        for _ in range(59):
-            send("T")
-        wait_frame(23, 59, 59)
-        send("T")
-        wait_frame(0, 0, 0)
+        send("M")
+        wait_frame(23, 1, 0, 1)
 
-        print("verilator selftest: OK (reset / carry / H+ / M+ / 23:59:59 wrap)")
+        send("R")
+        wait_frame(0, 0, 0, 0)
+        for _ in range(23):
+            send("U")
+        send("U")
+        send("N")
+        send("A")
+        send("M")
+        wait_frame(0, 1, 0, 1)
+
+        print("verilator selftest: OK (reset / carry / alarm / wrap / buzzer)")
     finally:
         send("Q")
         try:

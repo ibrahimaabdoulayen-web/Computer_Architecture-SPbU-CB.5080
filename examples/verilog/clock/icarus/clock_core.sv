@@ -1,30 +1,67 @@
 // ============================================================================
-// Синтезируемый контроллер часов.
+// Синтезируемый контроллер часов с будильником (Icarus-диалект).
 //
 // Один тактовый домен, один clk, все действия — по posedge clk.
-// cmd — код операции, который в реальном железе приходил бы от
-// синхронизированного дешифратора кнопок; в демо его шлёт пульт.
+// cmd — код операции (3 бита), синхронизируется двумя триггерами (2 FF).
 //
-//   cmd = 00 COUNT  — обычный ход времени
-//   cmd = 01 RESET  — 00:00:00
-//   cmd = 10 HOUR   — час +1
-//   cmd = 11 MIN    — минута +1
-//
-// В DUT нет задержек, системных задач и работы с FIFO: всё это в tb_clock.sv.
+//   cmd = 000 COUNT        — обычный ход времени
+//   cmd = 001 RESET        — 00:00:00, будильник 00:00, выключен
+//   cmd = 010 HOUR         — час текущего времени +1
+//   cmd = 011 MIN          — минута текущего времени +1
+//   cmd = 100 ALARM_HOUR   — час будильника +1
+//   cmd = 101 ALARM_MIN    — минута будильника +1
+//   cmd = 110 ALARM_TOGGLE — вкл/выкл будильник
+//   cmd = 111 NOP          — простой (для тактирования синхронизатора)
 // ============================================================================
 module clock_core (
     input  logic         clk,
-    input  logic [1:0]   cmd,
-    output clock_digits_t digits
+    input  logic [2:0]   cmd,
+    output clock_digits_t digits,
+    output wire          buzzer
 );
-    localparam logic [1:0] C_COUNT = 2'd0;
-    localparam logic [1:0] C_RESET = 2'd1;
-    localparam logic [1:0] C_HOUR  = 2'd2;
-    localparam logic [1:0] C_MIN   = 2'd3;
+    localparam logic [2:0] C_COUNT        = 3'd0;
+    localparam logic [2:0] C_RESET        = 3'd1;
+    localparam logic [2:0] C_HOUR         = 3'd2;
+    localparam logic [2:0] C_MIN          = 3'd3;
+    localparam logic [2:0] C_ALARM_HOUR   = 3'd4;
+    localparam logic [2:0] C_ALARM_MIN    = 3'd5;
+    localparam logic [2:0] C_ALARM_TOGGLE = 3'd6;
+    localparam logic [2:0] C_NOP          = 3'd7;
 
+    // ------------------------------------------------------------------------
+    // Синхронизатор кнопок: два последовательных триггера (2 FF).
+    // Защищает синхронную логику от метастабильности при реальном железе.
+    // ------------------------------------------------------------------------
+    logic [2:0] cmd_ff1, cmd_ff2;
+    wire  [2:0] cmd_sync = cmd_ff2;
+
+    always @(posedge clk) begin
+        cmd_ff1 <= cmd;
+        cmd_ff2 <= cmd_ff1;
+    end
+
+    // ------------------------------------------------------------------------
+    // Текущее время: HH:MM:SS (6 BCD-разрядов).
+    // ------------------------------------------------------------------------
     clock_digits_t d;
     assign digits = d;
 
+    // ------------------------------------------------------------------------
+    // Регистры уставки будильника: HH:MM + флаг включения.
+    // ------------------------------------------------------------------------
+    logic [3:0] alarm_h10, alarm_h1;
+    logic [3:0] alarm_m10, alarm_m1;
+    logic       alarm_en;
+
+    // Компаратор текущего времени и уставки будильника.
+    // Звенит всю минуту совпадения HH:MM, пока alarm_en = 1.
+    assign buzzer = alarm_en &&
+                    (d.h10 == alarm_h10) && (d.h1 == alarm_h1) &&
+                    (d.m10 == alarm_m10) && (d.m1 == alarm_m1);
+
+    // ------------------------------------------------------------------------
+    // Шесть BCD-сумматоров для текущего времени (как в исходной версии).
+    // ------------------------------------------------------------------------
     bcd_with_carry a_s1,  b_s1,  q_s1;
     bcd_with_carry a_s10, b_s10, q_s10;
     bcd_with_carry a_m1,  b_m1,  q_m1;
@@ -32,23 +69,19 @@ module clock_core (
     bcd_with_carry a_h1,  b_h1,  q_h1;
     bcd_with_carry a_h10, b_h10, q_h10;
 
-    // Разрешения инкремента. Для COUNT это цепочка переносов,
-    // для HOUR/MIN — прямая установка нужного разряда.
-    // Десятки секунд/минут считают по модулю 6 (не по модулю 10),
-    // поэтому их "переполнение" 5 -> 0 дешифруется отдельно.
-    wire inc_s1  = (cmd == C_COUNT);
-    wire inc_s10 = inc_s1 & q_s1.carry;
+    wire inc_s1   = (cmd_sync == C_COUNT);
+    wire inc_s10  = inc_s1 & q_s1.carry;
     wire sec_wrap = (d.s10 == 4'd5) && inc_s10;
 
-    wire inc_m1  = (cmd == C_COUNT) ? (q_s10.carry | sec_wrap) : (cmd == C_MIN);
-    wire inc_m10 = inc_m1 & q_m1.carry;
+    wire inc_m1   = (cmd_sync == C_COUNT) ? (q_s10.carry | sec_wrap)
+                                          : (cmd_sync == C_MIN);
+    wire inc_m10  = inc_m1 & q_m1.carry;
     wire min_wrap = (d.m10 == 4'd5) && inc_m10;
 
-    wire inc_h1  = (cmd == C_COUNT) ? (q_m10.carry | min_wrap) : (cmd == C_HOUR);
-    wire inc_h10 = inc_h1 & q_h1.carry;
+    wire inc_h1   = (cmd_sync == C_COUNT) ? (q_m10.carry | min_wrap)
+                                          : (cmd_sync == C_HOUR);
+    wire inc_h10  = inc_h1 & q_h1.carry;
 
-    // a.digit — текущая цифра, a.carry — перенос из младшего разряда.
-    // Второй операнд всегда 0: b.carry явно привязан, чтобы не было X.
     assign a_s1  = {d.s1,  inc_s1};
     assign a_s10 = {d.s10, inc_s10};
     assign a_m1  = {d.m1,  inc_m1};
@@ -70,13 +103,22 @@ module clock_core (
     bcd_alu u_h1  (.a(a_h1),  .b(b_h1),  .y(q_h1));
     bcd_alu u_h10 (.a(a_h10), .b(b_h10), .y(q_h10));
 
-    // 23:59:59 -> 00:00:00, а не 24:00:00.
     wire hour_wrap = (d.h10 == 4'd2) && (d.h1 == 4'd3) && inc_h1;
 
+    // ------------------------------------------------------------------------
+    // Синхронная логика: время + регистры будильника.
+    // ------------------------------------------------------------------------
     always @(posedge clk) begin
-        if (cmd == C_RESET) begin
+        if (cmd_sync == C_RESET) begin
             d <= {6{4'd0}};
+
+            alarm_h10 <= 4'd0;
+            alarm_h1  <= 4'd0;
+            alarm_m10 <= 4'd0;
+            alarm_m1  <= 4'd0;
+            alarm_en  <= 1'b0;
         end else begin
+            // --- текущее время ---
             d.s1  <= inc_s1  ? q_s1.digit  : d.s1;
             d.s10 <= sec_wrap ? 4'd0 : (inc_s10 ? q_s10.digit : d.s10);
 
@@ -89,6 +131,31 @@ module clock_core (
             end else begin
                 d.h1  <= inc_h1  ? q_h1.digit  : d.h1;
                 d.h10 <= inc_h10 ? q_h10.digit : d.h10;
+            end
+
+            // --- уставка и включение будильника ---
+            if (cmd_sync == C_ALARM_TOGGLE)
+                alarm_en <= ~alarm_en;
+
+            if (cmd_sync == C_ALARM_MIN) begin
+                if (alarm_m1 == 4'd9) begin
+                    alarm_m1  <= 4'd0;
+                    alarm_m10 <= (alarm_m10 == 4'd5) ? 4'd0 : alarm_m10 + 4'd1;
+                end else begin
+                    alarm_m1 <= alarm_m1 + 4'd1;
+                end
+            end
+
+            if (cmd_sync == C_ALARM_HOUR) begin
+                if (alarm_h10 == 4'd2 && alarm_h1 == 4'd3) begin
+                    alarm_h10 <= 4'd0;
+                    alarm_h1  <= 4'd0;
+                end else if (alarm_h1 == 4'd9) begin
+                    alarm_h1  <= 4'd0;
+                    alarm_h10 <= alarm_h10 + 4'd1;
+                end else begin
+                    alarm_h1 <= alarm_h1 + 4'd1;
+                end
             end
         end
     end

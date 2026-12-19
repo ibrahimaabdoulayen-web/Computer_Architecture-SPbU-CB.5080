@@ -5,12 +5,10 @@
 #   "windows-curses; sys_platform == 'win32'",
 # ]
 # ///
-"""Пульт часов: curses + два named pipe
+"""Пульт часов с будильником: curses + два named pipe.
 
-cmd.fifo  ->  vvp / Vclock (команды T/R/H/M/Q)
-disp.fifo <-  vvp / Vclock ("S <6 hex-масок сегментов>")
-
-curses_portable: stdlib на Unix, пакет windows-curses на Windows.
+cmd.fifo  ->  vvp / Vclock (T/R/H/M/U/N/A/Q)
+disp.fifo <-  vvp / Vclock ("S <6 hex-масок> B <0/1>")
 """
 
 import argparse
@@ -19,12 +17,10 @@ import os
 import sys
 import time
 
-# seg[0]=a, 1=b, 2=c, 3=d, 4=e, 5=f, 6=g
 SEG_ORDER = "abcdefg"
 
 
 def glyph(mask):
-    """Одна цифра 5x5 символов по маске сегментов."""
     lit = {name: bool(mask & (1 << i)) for i, name in enumerate(SEG_ORDER)}
     a, b, c, d = (lit[x] for x in ("a", "b", "c", "d"))
     e, f, g = (lit[x] for x in ("e", "f", "g"))
@@ -37,7 +33,7 @@ def glyph(mask):
     ]
 
 
-def draw(stdscr, masks, auto, period, help_on):
+def draw(stdscr, masks, auto, period, help_on, buzzer):
     height, width = stdscr.getmaxyx()
 
     def put(y, x, text):
@@ -48,24 +44,30 @@ def draw(stdscr, masks, auto, period, help_on):
                 pass
 
     stdscr.clear()
-    put(0, 1, "BCD CLOCK  -  Icarus / Verilator + named pipes")
+    put(0, 1, "BCD CLOCK + ALARM  -  Icarus / Verilator + named pipes")
 
     digits = [glyph(m) for m in masks]
     for row in range(5):
         line = ""
         for i in range(6):
-            if i in (2, 4):                      # разделители HH:MM:SS
+            if i in (2, 4):
                 line += (":" if row in (1, 3) else " ") + " "
             line += digits[i][row] + " "
         put(2 + row, 2, line)
 
+    if buzzer:
+        put(7, 1, "*** ALARM ***")
+
     state = "auto tick: %s  period: %.2fs" % ("ON " if auto else "OFF", period)
-    keys = "q quit | r reset | h hour+ | m min+ | p auto | space step | ? help"
+    keys = ("q quit | r reset | h hour+ | m min+ | "
+            "u alarm h+ | n alarm m+ | a alarm on/off | "
+            "p auto | space step | ? help")
     put(8, 1, state + "   " + keys)
 
     if help_on:
-        put(10, 1, "T=count  R=reset  H=hour+  M=min+  Q=quit (protocol over cmd.fifo)")
-        put(11, 1, "Frame: S <seg_h10> ... <seg_s1> in hex, bits = gfedcba")
+        put(10, 1, "T=count R=reset H=hour+ M=min+ "
+                   "U=alarm hour+ N=alarm min+ A=alarm toggle Q=quit")
+        put(11, 1, "Frame: S <seg_h10> ... <seg_s1> B <0/1> in hex, bits = gfedcba")
     stdscr.refresh()
 
 
@@ -77,14 +79,15 @@ def run(stdscr, args):
     except curses.error:
         pass
 
-    cmd_fd = os.open(args.cmd, os.O_WRONLY)              # ждёт reader (vvp)
-    # O_RDWR, чтобы не ловить EOF, когда vvp закрывает кадр после записи.
+    cmd_fd = os.open(args.cmd, os.O_WRONLY)
     disp_fd = os.open(args.disp, os.O_RDWR | os.O_NONBLOCK)
 
     def send(cmd):
         os.write(cmd_fd, (cmd + "\n").encode("ascii"))
 
     masks = [0] * 6
+    buzzer = 0
+    next_beep = 0.0
     buffer = ""
     auto = not args.no_auto
     period = args.period
@@ -92,14 +95,19 @@ def run(stdscr, args):
     help_on = False
     dirty = True
 
-    send("R")  # сбросить X-состояние регистров DUT
+    send("R")
 
     try:
         while True:
             now = time.monotonic()
+
             if auto and now >= next_tick:
                 send("T")
                 next_tick = now + period
+
+            if buzzer and now >= next_beep:
+                print("\a", end="", flush=True)
+                next_beep = now + 0.5
 
             ch = stdscr.getch()
             if ch != -1:
@@ -113,6 +121,12 @@ def run(stdscr, args):
                     send("H")
                 elif key == "m":
                     send("M")
+                elif key == "u":
+                    send("U")
+                elif key == "n":
+                    send("N")
+                elif key == "a":
+                    send("A")
                 elif key == "p":
                     auto = not auto
                     next_tick = now + period
@@ -133,17 +147,19 @@ def run(stdscr, args):
                 while "\n" in buffer:
                     line, buffer = buffer.split("\n", 1)
                     parts = line.split()
-                    if len(parts) >= 7 and parts[0] == "S":
+                    if len(parts) >= 9 and parts[0] == "S" and parts[7] == "B":
                         try:
                             frame = [int(x, 16) for x in parts[1:7]]
+                            b = 1 if int(parts[8], 10) else 0
                         except ValueError:
                             continue
-                        if frame != masks:
+                        if frame != masks or b != buzzer:
                             masks = frame
+                            buzzer = b
                             dirty = True
 
             if dirty:
-                draw(stdscr, masks, auto, period, help_on)
+                draw(stdscr, masks, auto, period, help_on, buzzer)
                 dirty = False
 
             time.sleep(0.02)
